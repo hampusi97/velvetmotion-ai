@@ -558,8 +558,8 @@ describe("companion chat reliability", () => {
     const horde = bodies.find((body) => body.prompt);
     assert.ok(horde, "AI Horde was called for the same turn");
     assert.match(horde.url, /aihorde\.net/);
-    assert.match(horde.prompt || "", new RegExp(`User: ${latest.replace(/[?]/g, "\\?")}\\nNova Reyes:$`));
-    assert.doesNotMatch(horde.prompt || "", /User: What's yours\?\nNova Reyes:/);
+    assert.ok((horde.prompt || "").endsWith(`User: ${latest}\nNova Reyes:`));
+    assert.equal((horde.prompt || "").includes("User: What's yours?\nNova Reyes:"), false);
     assert.ok((horde.prompt || "").length <= 7000, "a long persona must not push the latest line off the horde prompt");
 
     const guard = createChatTurnGuard("nova-reyes");
