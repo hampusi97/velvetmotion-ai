@@ -25,6 +25,13 @@ describe("identityLock", () => {
     assert.ok(locked.prompt.endsWith("editorial portrait at dusk"));
   });
 
+  it("sceneFirst keeps the user scene ahead of the face description", () => {
+    const locked = lockIdentity("smiling at a cafe", "chloe-parker", 4242, { sceneFirst: true });
+    assert.equal(locked.seed, 4242);
+    assert.ok(locked.prompt.startsWith("smiling at a cafe"));
+    assert.ok(locked.prompt.indexOf("smiling at a cafe") < locked.prompt.indexOf("Secondary face identity"));
+  });
+
   it("unknown id leaves the prompt untouched", () => {
     const res = lockIdentity("sunset portrait", "unknown-id-xyz", 1234);
     assert.equal(res.prompt, "sunset portrait");

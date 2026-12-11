@@ -37,15 +37,26 @@ export function identityFragment(companionId?: string): string {
   return seed ? `${seed}, consistent facial structure, same woman` : "";
 }
 
-/** Prepends identity text and locks the seed. Caller-supplied seeds still win. */
+/**
+ * Identity text is prepended for default portraits. When the caller has a
+ * user scene, pass sceneFirst so that scene stays at the front and the face
+ * description cannot replace it.
+ * Caller-supplied seeds still win.
+ */
 export function lockIdentity(
   prompt: string,
   companionId?: string,
   requestedSeed?: number,
+  opts?: { sceneFirst?: boolean },
 ): { prompt: string; seed: number } {
   const frag = identityFragment(companionId);
+  const next = !frag
+    ? prompt
+    : opts?.sceneFirst
+      ? `${prompt}. Secondary face identity only, keep the requested scene: ${frag}`
+      : `${frag}, ${prompt}`;
   return {
-    prompt: frag ? `${frag}, ${prompt}` : prompt,
+    prompt: next,
     seed: requestedSeed ?? (companionId ? seedFromId(companionId) : Math.floor(Math.random() * 90000) + 1000),
   };
 }
