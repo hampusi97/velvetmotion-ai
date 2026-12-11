@@ -17,6 +17,7 @@ import { reportGenerationSpeed } from "./localEngineBridge";
 import {
   buildDynamicSystemPrompt,
   sanitizeCompanionReply as sanitizeWithDynamicEngine,
+  stripLeakedReasoning,
   type CompanionMemoryItem,
 } from "./dynamicChatEngine";
 import {
@@ -82,30 +83,81 @@ function runtimeSettings(runtime?: ChatRouterRuntime): ChatRouterSettings {
   return runtime?.settings ?? loadRouterSettings();
 }
 
-function readCompletionText(data: unknown): string {
+const REASONING_PART_TYPES = new Set(["reasoning", "thinking", "reasoning_content", "reasoning_text"]);
+
+function textFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (!part || typeof part !== "object") return "";
+      const typed = part as { type?: unknown; text?: unknown };
+      const kind = typeof typed.type === "string" ? typed.type.toLowerCase() : "";
+      if (REASONING_PART_TYPES.has(kind)) return "";
+      return typeof typed.text === "string" ? typed.text : "";
+    })
+    .join("");
+}
+
+/** Visible assistant text only. reasoning / reasoning_content / thinking fields are ignored. */
+function extractVisibleCompletion(data: unknown): string {
   if (!data || typeof data !== "object") return "";
   const choices = (data as { choices?: unknown }).choices;
   if (!Array.isArray(choices) || !choices[0] || typeof choices[0] !== "object") return "";
   const choice = choices[0] as {
-    message?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown };
+    message?: { content?: unknown };
+    delta?: { content?: unknown };
     text?: unknown;
   };
-  const content = choice.message?.content;
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (!part || typeof part !== "object" || !("text" in part)) return "";
-        const typed = part as { type?: unknown; text?: unknown };
-        const kind = typeof typed.type === "string" ? typed.type.toLowerCase() : "";
-        if (kind === "reasoning" || kind === "thinking" || kind === "reasoning_content") return "";
-        return typeof typed.text === "string" ? typed.text : "";
-      })
-      .join("");
-  }
+  const fromMessage = textFromContent(choice.message?.content);
+  if (fromMessage) return fromMessage;
+  const fromDelta = textFromContent(choice.delta?.content);
+  if (fromDelta) return fromDelta;
   return typeof choice.text === "string" ? choice.text : "";
 }
+
+function readCompletionText(data: unknown): string {
+  return stripLeakedReasoning(extractVisibleCompletion(data)).trim();
+}
+
+/** Joins streamed content deltas and drops reasoning deltas before the reply is shown. */
+export function assembleStreamedCompletion(raw: string): string {
+  let visible = "";
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    try {
+      visible += extractVisibleCompletion(JSON.parse(payload) as unknown);
+    } catch {
+      /* a partial SSE chunk is not a reply */
+    }
+  }
+  return stripLeakedReasoning(visible).trim();
+}
+
+function withoutThinkingControls(extra: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...extra };
+  delete next.reasoning;
+  delete next.enable_thinking;
+  delete next.chat_template_kwargs;
+  delete next.think;
+  delete next.thinking;
+  return next;
+}
+
+/** OpenRouter / DeepSeek-style. `exclude` hides the trace; `effort: none` turns it off. */
+const OPENROUTER_THINKING_OFF = { reasoning: { exclude: true, effort: "none" } };
+
+/** vLLM, llama.cpp, and DeepSeek accept one of these. A 400 retries without them. */
+const COMPAT_THINKING_OFF = {
+  reasoning: { exclude: true, effort: "none" },
+  enable_thinking: false,
+  chat_template_kwargs: { enable_thinking: false },
+  thinking: { type: "disabled" },
+};
 
 function readHomeReply(data: unknown): string {
   if (!data || typeof data !== "object") return "";
@@ -213,6 +265,7 @@ async function fetchOpenAICompat(
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? CHAT_REQUEST_TIMEOUT_MS;
   const parse = opts.parse ?? readCompletionText;
+  let extraBody = { ...(opts.extraBody || {}) };
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const ctrl = new AbortController();
@@ -229,22 +282,34 @@ async function fetchOpenAICompat(
           model: opts.model || "local-model",
           messages,
           ...(opts.samplerPayload || { max_tokens: 260, temperature: 0.82 }),
-          ...(opts.extraBody || {}),
+          ...extraBody,
         }),
         signal: ctrl.signal,
       });
       if (!res.ok) {
-        if (attempt === 0) continue;
+        if (attempt === 0) {
+          if (res.status === 400) extraBody = withoutThinkingControls(extraBody);
+          continue;
+        }
         return "";
       }
-      let parsed: unknown;
-      try {
-        parsed = await res.json();
-      } catch {
-        if (attempt === 0) continue;
-        return "";
+      const rawBody = await res.text();
+      const contentType = res.headers.get("content-type") || "";
+      const looksLikeStream =
+        contentType.includes("text/event-stream") || rawBody.trimStart().startsWith("data:");
+      let text = "";
+      if (looksLikeStream) {
+        text = assembleStreamedCompletion(rawBody);
+      } else {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          if (attempt === 0) continue;
+          return "";
+        }
+        text = stripLeakedReasoning(parse(parsed)).trim();
       }
-      const text = parse(parsed).trim();
       if (!text) {
         if (attempt === 0) continue;
         return "";
@@ -475,6 +540,7 @@ async function tryOpenAIChatTiers(
       timeoutMs: cloudTimeout,
       fetchImpl,
       samplerPayload: buildSamplerPayload("custom", presetId, enableAntiSlop),
+      extraBody: COMPAT_THINKING_OFF,
     });
     const customClean = sanitizeCompanionReply(customRaw, companionName);
     if (customClean) return measure(customClean, "byok-custom", t0);
@@ -491,7 +557,7 @@ async function tryOpenAIChatTiers(
         "X-Title": "VelvetMotion AI",
       },
       samplerPayload: buildSamplerPayload("openrouter", presetId, enableAntiSlop),
-      extraBody: { reasoning: { exclude: true } },
+      extraBody: OPENROUTER_THINKING_OFF,
     });
     const orClean = sanitizeCompanionReply(orRaw, companionName);
     if (orClean) return { text: orClean, providerUsed: "openrouter-byok" };

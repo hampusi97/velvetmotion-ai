@@ -339,28 +339,55 @@ describe("companion chat reliability", () => {
   it("drops leaked reasoning, including the plain-prose second bubble from the live chat", () => {
     const spoken = "*leans in, voice low* I like the kind that makes people forget their names. Rain? Too wet. Snow? Too cold. But a scorch like this that glances at the sun? It turns everyone into an open book. What about you? Prefer your weather with a side of surprises?";
     const planning = "Okay, the user asked about my favorite weather. I need to keep it playful and flirty, matching the golden hour vibe. Let me think... I should avoid generic answers. Maybe something that hints at my performative side. Rain is too wet, snow too cold—I go with the heat. It makes people more open, which ties into my personality. Then I'll flip it back to them with a question that keeps the conversation going.";
+    const planningLeak = /the user asked|Let me think|avoid generic|flip it back|performative side|my personality|I go with the heat/i;
     const leaked = `${spoken}\n\n${planning}`;
     const cleaned = sanitizeCompanionReply(leaked, "Nova Reyes");
     assert.match(cleaned, /Rain\? Too wet/);
-    assert.doesNotMatch(cleaned, /the user asked|Let me think|avoid generic|flip it back/i);
+    assert.doesNotMatch(cleaned, planningLeak);
     const bubbles = splitIntoNaturalBubbles(cleaned);
     assert.ok(bubbles.length >= 1);
-    assert.equal(bubbles.some((bubble) => /the user asked/i.test(bubble)), false);
+    assert.equal(bubbles.some((bubble) => planningLeak.test(bubble)), false);
+
+    // The old sanitizer collapsed the blank line first, then the sentence split
+    // put this planning paragraph in its own bubble.
+    for (const collapsed of [`${spoken}\n${planning}`, `${spoken} ${planning}`]) {
+      const afterCollapse = sanitizeCompanionReply(collapsed, "Nova Reyes");
+      assert.match(afterCollapse, /Rain\? Too wet/);
+      assert.doesNotMatch(afterCollapse, planningLeak);
+      const collapsedBubbles = splitIntoNaturalBubbles(collapsed);
+      assert.ok(collapsedBubbles.length >= 1);
+      assert.equal(collapsedBubbles.some((bubble) => planningLeak.test(bubble)), false);
+      assert.match(collapsedBubbles.join(" "), /open book/);
+    }
 
     assert.match(sanitizeCompanionReply(`<think>${planning}</think>\n\n${spoken}`, "Nova Reyes"), /Rain\?/);
-    assert.doesNotMatch(sanitizeCompanionReply(`${spoken}\n<think>\n${planning}`, "Nova Reyes"), /the user asked/i);
+    assert.match(sanitizeCompanionReply(`<thinking>${planning}</thinking>\n\n${spoken}`, "Nova Reyes"), /Rain\?/);
+    assert.doesNotMatch(sanitizeCompanionReply(`<thinking type="inner">\n${planning}\n</thinking>\n${spoken}`, "Nova Reyes"), planningLeak);
+    assert.doesNotMatch(sanitizeCompanionReply(`${spoken}\n<think>\n${planning}`, "Nova Reyes"), planningLeak);
+    assert.doesNotMatch(sanitizeCompanionReply(`${spoken}<thinking>${planning}`, "Nova Reyes"), planningLeak);
+    assert.match(sanitizeCompanionReply(`${planning}</thinking>\n${spoken}`, "Nova Reyes"), /Rain\?/);
     assert.equal(sanitizeCompanionReply(`<think>${planning}`, "Nova Reyes"), "");
+    assert.equal(sanitizeCompanionReply(`<thinking>${planning}`, "Nova Reyes"), "");
+    assert.equal(sanitizeCompanionReply(`<thinking>${planning}</thinking>`, "Nova Reyes"), "");
     assert.equal(sanitizeCompanionReply(planning, "Nova Reyes"), "");
     assert.match(sanitizeCompanionReply("I need to see you closer tonight.", "Nova"), /closer tonight/);
+    assert.match(
+      sanitizeCompanionReply("Let me think... I should wear the lace for you tonight.", "Nova"),
+      /lace for you tonight/,
+    );
   });
 
   it("ignores reasoning fields and treats a reasoning-only completion as empty", async () => {
     const planning = "Okay, the user asked about my favorite weather. I need to keep it playful and flirty. Let me think... I should avoid generic answers.";
     const spoken = "Heat. The kind that makes you honest with me.";
     let sawThinkDisabled = false;
+    let sawEffortNone = false;
     const fetchImpl = (async (_url: string, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body || "{}")) as { reasoning?: { exclude?: boolean } };
+      const body = JSON.parse(String(init?.body || "{}")) as {
+        reasoning?: { exclude?: boolean; effort?: string };
+      };
       if (body.reasoning?.exclude) sawThinkDisabled = true;
+      if (body.reasoning?.effort === "none") sawEffortNone = true;
       return jsonResponse({
         choices: [{
           message: {
@@ -369,6 +396,7 @@ describe("companion chat reliability", () => {
               { type: "text", text: spoken },
             ],
             reasoning_content: planning,
+            reasoning: planning,
           },
         }],
       });
@@ -383,17 +411,73 @@ describe("companion chat reliability", () => {
       timeoutMs: 80,
     });
     assert.equal(sawThinkDisabled, true);
+    assert.equal(sawEffortNone, true);
     assert.equal(result.providerUsed, "openrouter-byok");
     assert.match(result.text, /makes you honest/);
     assert.doesNotMatch(result.text, /the user asked/i);
 
+    let planningCalls = 0;
     const onlyPlanning = await generateCompanionReply(history, persona, {
       settings: customSettings(),
-      fetchImpl: (async () => jsonResponse({ choices: [{ message: { content: planning, reasoning_content: planning } }] })) as typeof fetch,
+      fetchImpl: (async () => {
+        planningCalls += 1;
+        return jsonResponse({ choices: [{ message: { content: planning, reasoning_content: planning, reasoning: planning } }] });
+      }) as typeof fetch,
       timeoutMs: 80,
     });
+    assert.equal(planningCalls, 2, "a reasoning-only completion is empty, so the endpoint is retried once");
     assert.equal(onlyPlanning.providerUsed, "in-character-fallback");
     assert.doesNotMatch(onlyPlanning.text, /the user asked|Let me think/i);
+  });
+
+  it("drops reasoning deltas from a streamed completion and turns thinking off", async () => {
+    const planning = "Okay, the user asked about my favorite weather. I need to keep it playful. Let me think... I should avoid generic answers.";
+    const spoken = "Heat. Come closer and tell me yours.";
+    let sawThinkingOff = false;
+    const chunks = [
+      { choices: [{ delta: { reasoning_content: planning, reasoning: planning } }] },
+      { choices: [{ delta: { content: "<thinking>" + planning + "</thinking>" } }] },
+      { choices: [{ delta: { content: spoken } }] },
+    ];
+    const body = chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n";
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body || "{}")) as {
+        enable_thinking?: boolean;
+        chat_template_kwargs?: { enable_thinking?: boolean };
+        thinking?: { type?: string };
+      };
+      sawThinkingOff = sent.enable_thinking === false
+        && sent.chat_template_kwargs?.enable_thinking === false
+        && sent.thinking?.type === "disabled";
+      return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as typeof fetch;
+    const result = await generateCompanionReply(history, { ...persona, name: "Nova Reyes" }, {
+      settings: customSettings(),
+      fetchImpl,
+      timeoutMs: 80,
+    });
+    assert.equal(sawThinkingOff, true);
+    assert.equal(result.providerUsed, "byok-custom");
+    assert.match(result.text, /Come closer/);
+    assert.doesNotMatch(result.text, /the user asked|Let me think|avoid generic/i);
+  });
+
+  it("retries a strict endpoint once without thinking flags when they are rejected", async () => {
+    let calls = 0;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      calls += 1;
+      const sent = JSON.parse(String(init?.body || "{}")) as { enable_thinking?: boolean };
+      if (sent.enable_thinking === false) return jsonResponse({ error: "unknown parameter" }, 400);
+      return jsonResponse({ choices: [{ message: { content: "Stay with me. Say it slower." } }] });
+    }) as typeof fetch;
+    const result = await generateCompanionReply(history, persona, {
+      settings: customSettings(),
+      fetchImpl,
+      timeoutMs: 80,
+    });
+    assert.equal(calls, 2);
+    assert.equal(result.providerUsed, "byok-custom");
+    assert.match(result.text, /Stay with me/);
   });
 
   it("keeps the install prompt off chat composers", () => {

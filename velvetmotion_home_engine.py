@@ -164,8 +164,67 @@ def probe(url, timeout=0.8):
         return False
 
 
+_CLOSED_REASONING = re.compile(
+    r"<(think(?:ing)?|reasoning|analysis)\b[^>]*>[\s\S]*?</\1>",
+    re.IGNORECASE,
+)
+_UNCLOSED_REASONING = re.compile(
+    r"<(think(?:ing)?|reasoning|analysis)\b[^>]*>[\s\S]*$",
+    re.IGNORECASE,
+)
+_ORPHAN_REASONING_CLOSE = re.compile(
+    r"^[\s\S]*?</(think(?:ing)?|reasoning|analysis)>",
+    re.IGNORECASE,
+)
+_REASONING_PARTS = {"reasoning", "thinking", "reasoning_content", "reasoning_text"}
+
+
 def strip_think(text):
-    return re.sub(r"<think>[\s\S]*?</think>", "", text or "", flags=re.IGNORECASE).strip()
+    cleaned = text or ""
+    for _ in range(4):
+        updated = _CLOSED_REASONING.sub("", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = _UNCLOSED_REASONING.sub("", cleaned)
+    cleaned = _ORPHAN_REASONING_CLOSE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def visible_message_text(message):
+    """Assistant text only. reasoning_content / reasoning parts are not the reply."""
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+                continue
+            if not isinstance(part, dict):
+                continue
+            kind = str(part.get("type") or "").lower()
+            if kind in _REASONING_PARTS:
+                continue
+            if isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return "".join(parts)
+    return ""
+
+
+def post_chat(endpoint, payload, timeout=45):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 class VelvetEngineHandler(http.server.SimpleHTTPRequestHandler):
@@ -265,22 +324,29 @@ class VelvetEngineHandler(http.server.SimpleHTTPRequestHandler):
         for provider, endpoint, model in targets:
             try:
                 sampler_fields = build_home_sampler_payload(provider, body)
-                payload = json.dumps({
+                payload = {
                     "model": model,
                     "messages": messages,
                     **sampler_fields,
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    endpoint,
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=45) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    reply = strip_think(data["choices"][0]["message"]["content"])
-                    self.send_json(200, {"provider": provider, "reply": reply})
-                    return
+                }
+                try:
+                    if provider == "ollama":
+                        try:
+                            data = post_chat(endpoint, {**payload, "think": False})
+                        except urllib.error.HTTPError as exc:
+                            if exc.code != 400:
+                                raise
+                            data = post_chat(endpoint, payload)
+                    else:
+                        data = post_chat(endpoint, payload)
+                except Exception as exc:
+                    print(f"[VelvetEngine] {provider} chat error: {exc}")
+                    continue
+                reply = strip_think(visible_message_text(data.get("choices", [{}])[0].get("message")))
+                if not reply:
+                    continue
+                self.send_json(200, {"provider": provider, "reply": reply})
+                return
             except Exception as exc:
                 print(f"[VelvetEngine] {provider} chat error: {exc}")
 
