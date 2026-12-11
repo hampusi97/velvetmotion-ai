@@ -193,18 +193,26 @@ export function extractInlineImageRequests(rawReply: string): {
   return { cleanText, imagePrompts };
 }
 
-const REASONING_TAG_PATTERNS: RegExp[] = [
-  /<think\b[^>]*>[\s\S]*?<\/think>/gi,
-  /<reasoning\b[^>]*>[\s\S]*?<\/reasoning>/gi,
-  /<analysis\b[^>]*>[\s\S]*?<\/analysis>/gi,
-  /<\|think\|>[\s\S]*?<\|\/think\|>/gi,
-  /<\|begin_of_thought\|>[\s\S]*?<\|end_of_thought\|>/gi,
-  /◁think▷[\s\S]*?◁\/think▷/gi,
-  /^[\s\S]*?<\/think>/gi,
-  /^[\s\S]*?<\/reasoning>/gi,
-  /<(?:think|reasoning|analysis)\b[^>]*>[\s\S]*$/gi,
-  /<\|think\|>[\s\S]*$/gi,
-  /◁think▷[\s\S]*$/gi,
+const CLOSED_REASONING_TAG =
+  /<(think(?:ing)?|reasoning|analysis)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const UNCLOSED_REASONING_TAG =
+  /<(think(?:ing)?|reasoning|analysis)\b[^>]*>[\s\S]*$/gi;
+const ORPHAN_REASONING_CLOSE =
+  /^[\s\S]*?<\/(think(?:ing)?|reasoning|analysis)>/gi;
+
+/**
+ * One strong cue is enough. Weak lines like "I need to see you" or
+ * "Let me think... the red lace" are things she would actually say.
+ */
+const STRONG_REASONING_CUES: RegExp[] = [
+  /\bthe user (?:asked|said|wants|mentioned)\b/i,
+  /\bavoid generic\b/i,
+  /\bflip it back\b/i,
+  /\bperformative side\b/i,
+  /\bchain of thought\b/i,
+  /\bkeep (?:it|this) (?:playful|flirty|in character)\b/i,
+  /\bi (?:need|should|must|have) to (?:be|stay|keep) (?:it )?(?:playful|flirty)\b/i,
+  /\b(?:my|the) (?:response|reply) (?:should|needs|must|will)\b/i,
 ];
 
 /** Planning prose, not something the companion would say out loud. */
@@ -212,47 +220,87 @@ export function isModelReasoningText(text: string): boolean {
   const sample = text.trim();
   if (!sample) return false;
   if (/^(?:okay[,!]?\s+)?the user\b/i.test(sample)) return true;
-  if (/^let me think\b/i.test(sample) && /\b(?:user|reply|response|flirty|generic)\b/i.test(sample)) return true;
-  const cues = [
-    /\bthe user (asked|said|wants|mentioned)\b/i,
-    /\bi (?:need|should|must|have) to\b/i,
-    /\b(?:my|the) (?:response|reply|answer)\b/i,
-    /\blet me think\b/i,
-    /\bavoid generic\b/i,
-    /\bflip it back\b/i,
-    /\bkeep (?:it|this) (?:playful|flirty|in character)\b/i,
-    /\bperformative side\b/i,
-    /\bchain of thought\b/i,
-    /\bso (?:the|this) (?:conversation|reply)\b/i,
-  ];
-  let score = 0;
-  for (const cue of cues) if (cue.test(sample)) score += 1;
-  return score >= 2;
+  if (/^let me think\b/i.test(sample) && /\b(?:user|reply|response|flirty|generic|avoid)\b/i.test(sample)) return true;
+  return STRONG_REASONING_CUES.some((cue) => cue.test(sample));
 }
 
+function hasSpokenMarker(sentence: string): boolean {
+  return /[*“”"]/.test(sentence);
+}
+
+/** Sentences that keep going after a planning line, without being the reply. */
+function isPlanningContinuation(sentence: string): boolean {
+  return /\b(?:my personality|the conversation|generic|let me think|flip it back|performative|the user)\b/i.test(sentence);
+}
+
+function splitSentences(paragraph: string): string[] {
+  return paragraph.match(/[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$/g) || [paragraph];
+}
+
+function replaceGlobal(pattern: RegExp, value: string): string {
+  pattern.lastIndex = 0;
+  return value.replace(pattern, "");
+}
+
+function stripTaggedReasoning(text: string): string {
+  let next = text;
+  for (let pass = 0; pass < 6; pass++) {
+    const updated = replaceGlobal(CLOSED_REASONING_TAG, next);
+    if (updated === next) break;
+    next = updated;
+  }
+  next = replaceGlobal(/<\|think\|>[\s\S]*?<\|\/think\|>/gi, next);
+  next = replaceGlobal(/<\|begin_of_thought\|>[\s\S]*?<\|end_of_thought\|>/gi, next);
+  next = replaceGlobal(/◁think▷[\s\S]*?◁\/think▷/gi, next);
+  next = replaceGlobal(UNCLOSED_REASONING_TAG, next);
+  next = replaceGlobal(/<\|think\|>[\s\S]*$/gi, next);
+  next = replaceGlobal(/<\|begin_of_thought\|>[\s\S]*$/gi, next);
+  next = replaceGlobal(/◁think▷[\s\S]*$/gi, next);
+  next = replaceGlobal(ORPHAN_REASONING_CLOSE, next);
+  return next;
+}
+
+/**
+ * Drops planning paragraphs and, when a blank line was already collapsed,
+ * the planning sentences glued onto the reply. Spoken lines before that
+ * run stay. An in-character line with stage direction or quotes stays
+ * even if it sits next to the plan.
+ */
 function stripProseReasoning(text: string): string {
-  const paragraphs = text.split(/\n{2,}/);
-  const kept = paragraphs
-    .map((paragraph) => {
-      const sentences = paragraph.match(/[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$/g) || [paragraph];
-      if (sentences.length < 2) return paragraph;
-      const spoken = sentences.filter((sentence) => !isModelReasoningText(sentence));
-      return spoken.length < sentences.length ? spoken.join(" ") : paragraph;
-    })
-    .map((paragraph) => paragraph.trim())
-    .filter((paragraph) => paragraph && !isModelReasoningText(paragraph));
-  return kept.join("\n\n").trim();
+  const kept = text.split(/\n+/).map((paragraph) => {
+    const trimmed = paragraph.trim();
+    if (!trimmed) return "";
+    const sentences = splitSentences(trimmed);
+    const flags = sentences.map((sentence) => isModelReasoningText(sentence));
+    const first = flags.indexOf(true);
+    if (first === -1) return trimmed;
+    let end = flags.lastIndexOf(true);
+    while (
+      end + 1 < sentences.length &&
+      isPlanningContinuation(sentences[end + 1]) &&
+      !hasSpokenMarker(sentences[end + 1])
+    ) {
+      end += 1;
+    }
+    const spoken = sentences.filter((sentence, index) => {
+      if (index < first || index > end) return true;
+      return hasSpokenMarker(sentence) && !isModelReasoningText(sentence);
+    });
+    return spoken.join("").replace(/[ \t]{2,}/g, " ").trim();
+  });
+  return kept.filter(Boolean).join("\n\n").trim();
+}
+
+/** Removes tagged and untagged model planning before any bubble split. */
+export function stripLeakedReasoning(raw: string): string {
+  if (!raw || typeof raw !== "string") return "";
+  return stripProseReasoning(stripTaggedReasoning(raw)).trim();
 }
 
 /** Strips <think>, <reasoning>, role echoes, and robotic fallback strings cleanly. */
 export function sanitizeCompanionReply(raw: string, companionName: string): string {
   if (!raw || typeof raw !== 'string') return '';
-  let withoutThoughts = raw;
-  for (const pattern of REASONING_TAG_PATTERNS) {
-    pattern.lastIndex = 0;
-    withoutThoughts = withoutThoughts.replace(pattern, "");
-  }
-  withoutThoughts = stripProseReasoning(withoutThoughts);
+  const withoutThoughts = stripLeakedReasoning(raw);
   if (!withoutThoughts) return '';
   raw = withoutThoughts;
   const first = companionName.split(/\s+/)[0] || companionName;
@@ -267,10 +315,6 @@ export function sanitizeCompanionReply(raw: string, companionName: string): stri
     /(?:^|\s)[\(\[]\s*(?:(?:she(?:'|\u2019)?s|she\s+is)\s+)?(?:typing|pause)\s*(?:\.{1,3}|…)?\s*[\)\]]|(?:^|\s)\*\s*(?:(?:she(?:'|\u2019)?s|she\s+is)\s+)?(?:typing|pause)\s*(?:\.{1,3}|…)?\s*\*/gi;
 
   const text = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, '')
-    .replace(/^[\s\S]*?<\/think>/gi, '')
-    .replace(/<(?:think|reasoning)>[\s\S]*$/gi, '')
     .trim()
     .replace(prefixRx, '')
     .replace(typingStageRx, ' ')
@@ -300,7 +344,7 @@ export function sanitizeCompanionReply(raw: string, companionName: string): stri
 
 /** Splits a longer reply into 1–2 natural texting bubbles for human-like pacing. */
 export function splitIntoNaturalBubbles(reply: string): string[] {
-  const clean = (reply || "").trim();
+  const clean = stripLeakedReasoning(reply || "").trim();
   if (!clean) return [];
   if (clean.length < 130) return [clean];
 

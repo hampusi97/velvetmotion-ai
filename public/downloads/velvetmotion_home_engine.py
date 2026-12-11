@@ -165,8 +165,136 @@ def probe(url, timeout=0.8):
         return False
 
 
+_CLOSED_REASONING = re.compile(
+    r"<(think(?:ing)?|reasoning|analysis)\b[^>]*>[\s\S]*?</\1>",
+    re.IGNORECASE,
+)
+_UNCLOSED_REASONING = re.compile(
+    r"<(think(?:ing)?|reasoning|analysis)\b[^>]*>[\s\S]*$",
+    re.IGNORECASE,
+)
+_ORPHAN_REASONING_CLOSE = re.compile(
+    r"^[\s\S]*?</(think(?:ing)?|reasoning|analysis)>",
+    re.IGNORECASE,
+)
+_REASONING_PARTS = {"reasoning", "thinking", "reasoning_content", "reasoning_text"}
+_STRONG_REASONING = [
+    re.compile(r"\bthe user (?:asked|said|wants|mentioned)\b", re.IGNORECASE),
+    re.compile(r"\bavoid generic\b", re.IGNORECASE),
+    re.compile(r"\bflip it back\b", re.IGNORECASE),
+    re.compile(r"\bperformative side\b", re.IGNORECASE),
+    re.compile(r"\bchain of thought\b", re.IGNORECASE),
+    re.compile(r"\bkeep (?:it|this) (?:playful|flirty|in character)\b", re.IGNORECASE),
+    re.compile(
+        r"\bi (?:need|should|must|have) to (?:be|stay|keep) (?:it )?(?:playful|flirty)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:my|the) (?:response|reply) (?:should|needs|must|will)\b", re.IGNORECASE),
+]
+_OKAY_THE_USER = re.compile(r"^(?:okay[,!]?\s+)?the user\b", re.IGNORECASE)
+_LET_ME_THINK = re.compile(r"^let me think\b", re.IGNORECASE)
+_LET_ME_THINK_PLAN = re.compile(r"\b(?:user|reply|response|flirty|generic|avoid)\b", re.IGNORECASE)
+_SPOKEN_MARKER = re.compile(r"[*“”\"]")
+_PLANNING_TAIL = re.compile(
+    r"\b(?:my personality|the conversation|generic|let me think|flip it back|performative|the user)\b",
+    re.IGNORECASE,
+)
+_SENTENCE = re.compile(r"[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$")
+
+
+def is_model_reasoning_text(text):
+    """Same clear meta-planning cues as the browser chat sanitizer."""
+    sample = (text or "").strip()
+    if not sample:
+        return False
+    if _OKAY_THE_USER.search(sample):
+        return True
+    if _LET_ME_THINK.search(sample) and _LET_ME_THINK_PLAN.search(sample):
+        return True
+    return any(cue.search(sample) for cue in _STRONG_REASONING)
+
+
+def _split_sentences(paragraph):
+    return _SENTENCE.findall(paragraph) or [paragraph]
+
+
+def strip_prose_reasoning(text):
+    kept = []
+    for paragraph in re.split(r"\n+", text or ""):
+        trimmed = paragraph.strip()
+        if not trimmed:
+            continue
+        sentences = _split_sentences(trimmed)
+        flags = [is_model_reasoning_text(sentence) for sentence in sentences]
+        if True not in flags:
+            kept.append(trimmed)
+            continue
+        first = flags.index(True)
+        end = len(flags) - 1 - flags[::-1].index(True)
+        while (
+            end + 1 < len(sentences)
+            and _PLANNING_TAIL.search(sentences[end + 1])
+            and not _SPOKEN_MARKER.search(sentences[end + 1])
+        ):
+            end += 1
+        spoken = []
+        for index, sentence in enumerate(sentences):
+            if index < first or index > end:
+                spoken.append(sentence)
+            elif _SPOKEN_MARKER.search(sentence) and not is_model_reasoning_text(sentence):
+                spoken.append(sentence)
+        joined = re.sub(r"[ \t]{2,}", " ", "".join(spoken)).strip()
+        if joined:
+            kept.append(joined)
+    return "\n\n".join(kept).strip()
+
+
 def strip_think(text):
-    return re.sub(r"<think>[\s\S]*?</think>", "", text or "", flags=re.IGNORECASE).strip()
+    cleaned = text or ""
+    for _ in range(4):
+        updated = _CLOSED_REASONING.sub("", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = _UNCLOSED_REASONING.sub("", cleaned)
+    cleaned = _ORPHAN_REASONING_CLOSE.sub("", cleaned)
+    return strip_prose_reasoning(cleaned).strip()
+
+
+def visible_message_text(message):
+    """Assistant text only. reasoning_content / reasoning parts are not the reply."""
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+                continue
+            if not isinstance(part, dict):
+                continue
+            kind = str(part.get("type") or "").lower()
+            if kind in _REASONING_PARTS:
+                continue
+            if isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return "".join(parts)
+    return ""
+
+
+def post_chat(endpoint, payload, timeout=45):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 class VelvetEngineHandler(http.server.SimpleHTTPRequestHandler):
@@ -287,22 +415,29 @@ class VelvetEngineHandler(http.server.SimpleHTTPRequestHandler):
         for provider, endpoint, model in targets:
             try:
                 sampler_fields = build_home_sampler_payload(provider, body)
-                payload = json.dumps({
+                payload = {
                     "model": model,
                     "messages": messages,
                     **sampler_fields,
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    endpoint,
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=45) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    reply = strip_think(data["choices"][0]["message"]["content"])
-                    self.send_json(200, {"provider": provider, "reply": reply})
-                    return
+                }
+                try:
+                    if provider == "ollama":
+                        try:
+                            data = post_chat(endpoint, {**payload, "think": False})
+                        except urllib.error.HTTPError as exc:
+                            if exc.code != 400:
+                                raise
+                            data = post_chat(endpoint, payload)
+                    else:
+                        data = post_chat(endpoint, payload)
+                except Exception as exc:
+                    print(f"[VelvetEngine] {provider} chat error: {exc}")
+                    continue
+                reply = strip_think(visible_message_text(data.get("choices", [{}])[0].get("message")))
+                if not reply:
+                    continue
+                self.send_json(200, {"provider": provider, "reply": reply})
+                return
             except Exception as exc:
                 print(f"[VelvetEngine] {provider} chat error: {exc}")
 
