@@ -34,6 +34,10 @@ export function GroupChat({ onHome }: { onHome: () => void }) {
   const [selected, setSelected] = useState<string[]>(pickDefaultPair);
   const [started, setStarted] = useState(false);
   const [messages, setMessages] = useState<Msg[]>([]);
+  const messagesRef = useRef<Msg[]>([]);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
   const [input, setInput] = useState("");
   const [typingSpeaker, setTypingSpeaker] = useState<{ name: string; slot: 0 | 1 } | null>(null);
   const [agentStatuses, setAgentStatuses] = useState<Record<string, "idle" | "thinking">>({});
@@ -94,6 +98,7 @@ export function GroupChat({ onHome }: { onHome: () => void }) {
       setErrorMsg(guard.reason);
       return;
     }
+    if (guardRef.current.snapshot().locked) guardRef.current.invalidateInFlight();
     const generation = guardRef.current.tryStart();
     if (generation === null) return;
     const originId = guardRef.current.snapshot().conversationId;
@@ -101,7 +106,8 @@ export function GroupChat({ onHome }: { onHome: () => void }) {
     setInput("");
 
     const [a, b] = girls;
-    const next: Msg[] = [...messages, { role: "user", content: text }];
+    const next: Msg[] = [...messagesRef.current, { role: "user", content: text }];
+    messagesRef.current = next;
     const isCurrent = () => mountedRef.current && guardRef.current.isCurrent(generation, originId);
     if (isCurrent()) {
       setMessages(next);
@@ -154,9 +160,10 @@ export function GroupChat({ onHome }: { onHome: () => void }) {
       const afterA = [...next, msgA];
       if (isCurrent()) {
         setMessages(afterA);
+        messagesRef.current = afterA;
         setAgentStatuses({ [a.id]: "idle", [b.id]: "thinking" });
+        earnCompanionXp(a.id, 4);
       }
-      earnCompanionXp(a.id, 4);
 
       if (isCurrent()) setTypingSpeaker({ name: b.name.split(" ")[0], slot: 1 });
       const historyB = toHistory(afterA);
@@ -175,9 +182,10 @@ export function GroupChat({ onHome }: { onHome: () => void }) {
       ];
       if (isCurrent()) {
         setMessages(afterB);
+        messagesRef.current = afterB;
         setAgentStatuses({ [a.id]: "idle", [b.id]: "idle" });
+        earnCompanionXp(b.id, 4);
       }
-      earnCompanionXp(b.id, 4);
 
       const mediaIntent = detectExplicitMediaIntent(text);
       if (mediaIntent?.kind === "image" && isCurrent()) {
@@ -225,7 +233,11 @@ export function GroupChat({ onHome }: { onHome: () => void }) {
           setTypingSpeaker(null);
           setAgentStatuses({ [a.id]: "idle", [b.id]: "idle" });
         }
-      } else if (mountedRef.current && guardRef.current.snapshot().conversationId === originId) {
+      } else if (
+        mountedRef.current &&
+        guardRef.current.snapshot().conversationId === originId &&
+        !guardRef.current.snapshot().locked
+      ) {
         setTypingSpeaker(null);
         setAgentStatuses({ [a.id]: "idle", [b.id]: "idle" });
       }

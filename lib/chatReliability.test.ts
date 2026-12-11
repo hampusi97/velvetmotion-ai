@@ -4,13 +4,14 @@ import {
   CHAT_REQUEST_TIMEOUT_MS,
   ensureVisibleReply,
   generateCompanionReply,
+  historyEndingWithLatestUser,
   type ChatRouterRuntime,
   type CompanionPersona,
   type RouterMessage,
 } from "./chatRouter";
 import { detectExplicitMediaIntent, sanitizeCompanionReply, splitIntoNaturalBubbles } from "./dynamicChatEngine";
 import { installPromptOverlapsComposer } from "../components/InstallPrompt";
-import { createChatTurnGuard, createTranscriptRevision, shouldCommitTurnToActiveView } from "./chatTurn";
+import { canCommitAssistantReply, createChatTurnGuard, createTranscriptRevision, shouldCommitTurnToActiveView } from "./chatTurn";
 
 const persona: CompanionPersona = {
   id: "aria-vale",
@@ -496,5 +497,104 @@ describe("companion chat reliability", () => {
     assert.equal(installPromptOverlapsComposer("group"), true);
     assert.equal(installPromptOverlapsComposer("dual"), true);
     assert.equal(installPromptOverlapsComposer("home"), false);
+  });
+
+  it("sends the latest user message last on every provider, and a stale reply cannot render", async () => {
+    const weather = "What's your favorite kind of weather, and why?";
+    const earlier = "What's yours?";
+    const latest = "Think about it and tell me your ideal date.";
+    const nova: CompanionPersona = {
+      ...persona,
+      id: "nova-reyes",
+      name: "Nova Reyes",
+      backstory: "Night-shift streamer. ".repeat(900),
+    };
+    const staleTranscript: RouterMessage[] = [
+      { role: "user", text: weather },
+      { role: "assistant", text: "Golden hour with a warm breeze." },
+      { role: "user", text: earlier },
+    ];
+    const withBothUserLines: RouterMessage[] = [
+      ...staleTranscript,
+      { role: "user", text: latest },
+    ];
+
+    assert.equal(historyEndingWithLatestUser(withBothUserLines).at(-1)?.text, latest);
+    assert.equal(historyEndingWithLatestUser(withBothUserLines).at(-2)?.role, "assistant");
+    assert.equal(historyEndingWithLatestUser(staleTranscript, latest).at(-1)?.text, latest);
+    assert.equal(historyEndingWithLatestUser(staleTranscript).at(-1)?.text, earlier);
+
+    const bodies: Array<{ url: string; messages?: Array<{ role: string; content: string }>; prompt?: string; seed?: number }> = [];
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body || "{}")) as {
+        messages?: Array<{ role: string; content: string }>;
+        prompt?: string;
+        seed?: number;
+      };
+      bodies.push({ url, messages: parsed.messages, prompt: parsed.prompt, seed: parsed.seed });
+      return jsonResponse({ choices: [{ message: { content: "Friday night, just us, no clocks." } }] });
+    }) as typeof fetch;
+
+    await generateCompanionReply(withBothUserLines, nova, {
+      settings: customSettings(),
+      fetchImpl,
+      timeoutMs: 1000,
+      latestUserText: latest,
+    });
+    await generateCompanionReply(staleTranscript, nova, {
+      settings: customSettings("ai-horde"),
+      fetchImpl,
+      timeoutMs: 1000,
+      latestUserText: latest,
+    });
+
+    const openai = bodies.find((body) => Array.isArray(body.messages));
+    assert.ok(openai, "the OpenAI-compatible provider was called");
+    assert.equal(openai.messages?.at(-1)?.role, "user");
+    assert.equal(openai.messages?.at(-1)?.content, latest);
+    assert.equal(openai.messages?.at(-2)?.role, "assistant");
+    assert.equal(openai.messages?.some((message) => message.content === earlier), false);
+
+    const horde = bodies.find((body) => body.prompt);
+    assert.ok(horde, "AI Horde was called for the same turn");
+    assert.match(horde.url, /aihorde\.net/);
+    assert.ok((horde.prompt || "").endsWith(`User: ${latest}\nNova Reyes:`));
+    assert.equal((horde.prompt || "").includes("User: What's yours?\nNova Reyes:"), false);
+    assert.match(horde.prompt || "", /React to the latest user message/);
+    assert.ok((horde.prompt || "").length <= 7000, "a long persona must not push the latest line off the horde prompt");
+
+    const guard = createChatTurnGuard("nova-reyes");
+    const revisions = createTranscriptRevision();
+    const firstGen = guard.tryStart();
+    const firstRev = revisions.start("nova-reyes");
+    const live = [
+      { role: "user", content: weather },
+      { role: "assistant", content: "Golden hour with a warm breeze." },
+      { role: "user", content: earlier },
+    ];
+    guard.invalidateInFlight();
+    const secondGen = guard.tryStart();
+    const secondRev = revisions.start("nova-reyes");
+    live.push({ role: "user", content: latest });
+
+    assert.equal(guard.isCurrent(firstGen || 0, "nova-reyes"), false);
+    assert.equal(canCommitAssistantReply({
+      revisionOwns: revisions.owns("nova-reyes", firstRev),
+      turnUserText: earlier,
+      liveMessages: live,
+    }), false, "the weather-style reply for the previous turn cannot render");
+    assert.equal(canCommitAssistantReply({
+      revisionOwns: true,
+      turnUserText: earlier,
+      liveMessages: live,
+    }), false);
+    assert.equal(guard.isCurrent(secondGen || 0, "nova-reyes"), true);
+    assert.equal(canCommitAssistantReply({
+      revisionOwns: revisions.owns("nova-reyes", secondRev),
+      turnUserText: latest,
+      liveMessages: live,
+    }), true);
+    assert.equal(guard.settle(firstGen || 0, "success"), false);
+    assert.equal(guard.snapshot().locked, true, "the superseded turn cannot unlock the newer one");
   });
 });
