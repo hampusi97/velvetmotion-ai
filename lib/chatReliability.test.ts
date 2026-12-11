@@ -560,6 +560,7 @@ describe("companion chat reliability", () => {
     assert.match(horde.url, /aihorde\.net/);
     assert.ok((horde.prompt || "").endsWith(`User: ${latest}\nNova Reyes:`));
     assert.equal((horde.prompt || "").includes("User: What's yours?\nNova Reyes:"), false);
+    assert.match(horde.prompt || "", /React to the latest user message/);
     assert.ok((horde.prompt || "").length <= 7000, "a long persona must not push the latest line off the horde prompt");
 
     const guard = createChatTurnGuard("nova-reyes");

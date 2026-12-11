@@ -160,9 +160,10 @@ export function GroupChat({ onHome }: { onHome: () => void }) {
       const afterA = [...next, msgA];
       if (isCurrent()) {
         setMessages(afterA);
+        messagesRef.current = afterA;
         setAgentStatuses({ [a.id]: "idle", [b.id]: "thinking" });
+        earnCompanionXp(a.id, 4);
       }
-      earnCompanionXp(a.id, 4);
 
       if (isCurrent()) setTypingSpeaker({ name: b.name.split(" ")[0], slot: 1 });
       const historyB = toHistory(afterA);
@@ -181,9 +182,10 @@ export function GroupChat({ onHome }: { onHome: () => void }) {
       ];
       if (isCurrent()) {
         setMessages(afterB);
+        messagesRef.current = afterB;
         setAgentStatuses({ [a.id]: "idle", [b.id]: "idle" });
+        earnCompanionXp(b.id, 4);
       }
-      earnCompanionXp(b.id, 4);
 
       const mediaIntent = detectExplicitMediaIntent(text);
       if (mediaIntent?.kind === "image" && isCurrent()) {

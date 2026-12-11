@@ -354,6 +354,45 @@ async function fetchOpenAICompat(
   return "";
 }
 
+const HORDE_PROMPT_MAX = 7000;
+
+/**
+ * Horde keeps the front of an overlong prompt. Stay inside the cap by shortening
+ * the backstory first, then the oldest turns, and always keep the style rules
+ * and the latest user line.
+ */
+function hordePrompt(head: string, rules: string, turns: string, speaker: string): string {
+  const body = [head, rules, turns].filter((part) => part.trim().length > 0).join("\n\n");
+  return body ? `${body}\n${speaker}:` : `${speaker}:`;
+}
+
+function capHordePrompt(system: string, transcript: string, speaker: string): string {
+  const rulesAt = system.indexOf("CONVERSATION STYLE RULES");
+  const systemHead = (rulesAt >= 0 ? system.slice(0, rulesAt) : system).trimEnd();
+  const systemRules = (rulesAt >= 0 ? system.slice(rulesAt) : "").trim();
+  const full = hordePrompt(systemHead, systemRules, transcript, speaker);
+  if (full.length <= HORDE_PROMPT_MAX) return full;
+
+  const pinned = hordePrompt("", systemRules, transcript, speaker);
+  if (pinned.length <= HORDE_PROMPT_MAX) {
+    const budget = HORDE_PROMPT_MAX - pinned.length - 2;
+    const head = budget > 0 ? systemHead.slice(0, budget).trimEnd() : "";
+    return hordePrompt(head, systemRules, transcript, speaker);
+  }
+
+  const lines = transcript.split("\n").filter((line) => line.length > 0);
+  let kept = lines.slice();
+  let body = hordePrompt("", systemRules, kept.join("\n"), speaker);
+  while (kept.length > 1 && body.length > HORDE_PROMPT_MAX) {
+    kept = kept.slice(1);
+    body = hordePrompt("", systemRules, kept.join("\n"), speaker);
+  }
+  if (body.length <= HORDE_PROMPT_MAX) return body;
+  const suffix = `\n${kept.at(-1) || ""}\n${speaker}:`;
+  const rulesBudget = Math.max(0, HORDE_PROMPT_MAX - suffix.length);
+  return `${systemRules.slice(Math.max(0, systemRules.length - rulesBudget))}${suffix}`;
+}
+
 async function callHordeText(
   persona: CompanionPersona,
   history: RouterMessage[],
@@ -364,17 +403,10 @@ async function callHordeText(
   const started = Date.now();
   const remaining = () => Math.max(0, timeoutMs - (Date.now() - started));
   const finalized = historyEndingWithLatestUser(history);
-  const latest = [...finalized].reverse().find((message) => message.role === "user")?.text || "";
   const transcript = finalized
     .map((m) => `${m.role === "user" ? "User" : persona.name}: ${m.text}`)
     .join("\n");
-  // Horde workers keep the front of a long prompt and cut the tail, which drops
-  // the newest user line. Trim the front and pin that line to the end.
-  const suffix = latest ? `\nUser: ${latest}\n${persona.name}:` : `\n${persona.name}:`;
-  let prompt = `${systemPrompt(persona)}\n\n${transcript}\n${persona.name}:`;
-  if (prompt.length > 7000) {
-    prompt = `${prompt.slice(0, Math.max(0, 7000 - suffix.length))}${suffix}`;
-  }
+  const prompt = capHordePrompt(systemPrompt(persona), transcript, persona.name);
   const apiKey = runtimeSettings(runtime).aiHordeApiKey || "0000000000";
 
   const submit = async (): Promise<{ id: string; retryable: boolean }> => {

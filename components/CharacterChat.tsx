@@ -1206,6 +1206,7 @@ export function CharacterChat({ character, romanceMode, onBack, onOpen3D, onSele
     setGeneratingPhoto(true);
     if (turn.isCurrent()) setClipStatus("Running Client Director Pipeline (Mood → Reply → Selfie)...");
     const nextWithUser: ChatMessage[] = [...messagesRef.current, { role: "user", content: promptText }];
+    turn.commit(nextWithUser);
     let replyText = fallbackReply(character, promptText, romanceMode);
     try {
       replyText = (await requestReplyForHistory(nextWithUser, promptText))?.text || replyText;
