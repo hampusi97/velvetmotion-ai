@@ -212,8 +212,7 @@ const STRONG_REASONING_CUES: RegExp[] = [
   /\bchain of thought\b/i,
   /\bkeep (?:it|this) (?:playful|flirty|in character)\b/i,
   /\bi (?:need|should|must|have) to (?:be|stay|keep) (?:it )?(?:playful|flirty)\b/i,
-  /\b(?:my|the) (?:response|reply)\b/i,
-  /\bthe answer (?:should|needs|must|will|is to)\b/i,
+  /\b(?:my|the) (?:response|reply) (?:should|needs|must|will)\b/i,
 ];
 
 /** Planning prose, not something the companion would say out loud. */

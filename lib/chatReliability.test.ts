@@ -375,6 +375,15 @@ describe("companion chat reliability", () => {
       sanitizeCompanionReply("Let me think... I should wear the lace for you tonight.", "Nova"),
       /lace for you tonight/,
     );
+    assert.equal(
+      sanitizeCompanionReply("The answer should be obvious by now: a late-night drive with you.", "Nova"),
+      "The answer should be obvious by now: a late-night drive with you.",
+    );
+    assert.match(
+      sanitizeCompanionReply("I loved the reply you left on my mirror.", "Nova"),
+      /reply you left/,
+    );
+    assert.equal(sanitizeCompanionReply("I should avoid generic answers.", "Nova"), "");
   });
 
   it("ignores reasoning fields and treats a reasoning-only completion as empty", async () => {
@@ -463,21 +472,23 @@ describe("companion chat reliability", () => {
   });
 
   it("retries a strict endpoint once without thinking flags when they are rejected", async () => {
-    let calls = 0;
-    const fetchImpl = (async (_url: string, init?: RequestInit) => {
-      calls += 1;
-      const sent = JSON.parse(String(init?.body || "{}")) as { enable_thinking?: boolean };
-      if (sent.enable_thinking === false) return jsonResponse({ error: "unknown parameter" }, 400);
-      return jsonResponse({ choices: [{ message: { content: "Stay with me. Say it slower." } }] });
-    }) as typeof fetch;
-    const result = await generateCompanionReply(history, persona, {
-      settings: customSettings(),
-      fetchImpl,
-      timeoutMs: 80,
-    });
-    assert.equal(calls, 2);
-    assert.equal(result.providerUsed, "byok-custom");
-    assert.match(result.text, /Stay with me/);
+    for (const status of [400, 422]) {
+      let calls = 0;
+      const fetchImpl = (async (_url: string, init?: RequestInit) => {
+        calls += 1;
+        const sent = JSON.parse(String(init?.body || "{}")) as { enable_thinking?: boolean };
+        if (sent.enable_thinking === false) return jsonResponse({ error: "unknown parameter" }, status);
+        return jsonResponse({ choices: [{ message: { content: "Stay with me. Say it slower." } }] });
+      }) as typeof fetch;
+      const result = await generateCompanionReply(history, persona, {
+        settings: customSettings(),
+        fetchImpl,
+        timeoutMs: 80,
+      });
+      assert.equal(calls, 2, `HTTP ${status} must drop thinking controls before the retry`);
+      assert.equal(result.providerUsed, "byok-custom");
+      assert.match(result.text, /Stay with me/);
+    }
   });
 
   it("keeps the install prompt off chat composers", () => {

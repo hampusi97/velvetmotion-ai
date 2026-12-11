@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Unit & live HTTP tests for VelvetMotion Python workers (Telegram bridge & ComfyUI/Forge proxy)."""
 
+import importlib.util
 import json
 import threading
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 from workers.local_media_proxy import LocalProxyHandler, build_comfy_workflow
 from workers.telegram_bridge import ChatSessionState, VelvetTelegramBridge
@@ -80,6 +82,35 @@ class TestVelvetWorkers(unittest.TestCase):
         self.assertEqual(len(session.messages), 16)
         self.assertEqual(session.messages[0]["content"], "msg-4")
         self.assertEqual(session.messages[-1]["content"], "msg-19")
+
+
+def _load_home_engine(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestHomeEngineReasoningStrip(unittest.TestCase):
+    def test_api_chat_strips_untagged_planning_and_keeps_ordinary_answers(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        spoken = "The answer should be obvious by now: a late-night drive with you."
+        planning = (
+            "Okay, the user asked about my favorite weather. I need to keep it playful and flirty. "
+            "Let me think... I should avoid generic answers."
+        )
+        for path, name in (
+            (root / "public" / "downloads" / "velvetmotion_home_engine.py", "downloads_home_engine"),
+            (root / "velvetmotion_home_engine.py", "root_home_engine"),
+        ):
+            engine = _load_home_engine(path, name)
+            cleaned = engine.strip_think(f"{spoken}\n\n{planning}")
+            self.assertIn("late-night drive with you", cleaned)
+            self.assertNotIn("the user asked", cleaned.lower())
+            self.assertNotIn("avoid generic", cleaned.lower())
+            self.assertEqual(engine.strip_think(spoken), spoken)
+            self.assertEqual(engine.strip_think(planning), "")
 
 
 if __name__ == "__main__":

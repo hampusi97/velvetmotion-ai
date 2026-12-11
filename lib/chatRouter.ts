@@ -288,7 +288,7 @@ async function fetchOpenAICompat(
       });
       if (!res.ok) {
         if (attempt === 0) {
-          if (res.status === 400) extraBody = withoutThinkingControls(extraBody);
+          if (res.status === 400 || res.status === 422) extraBody = withoutThinkingControls(extraBody);
           continue;
         }
         return "";
