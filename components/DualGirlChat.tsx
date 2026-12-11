@@ -28,6 +28,10 @@ export function DualGirlChat({
   );
   const [started, setStarted] = useState(false);
   const [messages, setMessages] = useState<Msg[]>([]);
+  const messagesRef = useRef<Msg[]>([]);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -70,6 +74,7 @@ export function DualGirlChat({
       setErrorMsg(guard.reason);
       return;
     }
+    if (guardRef.current.snapshot().locked) guardRef.current.invalidateInFlight();
     const generation = guardRef.current.tryStart();
     if (generation === null) return;
     const originId = guardRef.current.snapshot().conversationId;
@@ -77,7 +82,8 @@ export function DualGirlChat({
     setInput("");
     setBusy(true);
     setErrorMsg(null);
-    const next: Msg[] = [...messages, { role: "user", content: text }];
+    const next: Msg[] = [...messagesRef.current, { role: "user", content: text }];
+    messagesRef.current = next;
     const isCurrent = () => mountedRef.current && guardRef.current.isCurrent(generation, originId);
     if (isCurrent()) setMessages(next);
 

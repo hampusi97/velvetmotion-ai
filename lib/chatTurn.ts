@@ -1,7 +1,8 @@
 /**
  * Synchronous turn lock shared by companion chat, dual chat, and group chat.
- * A second submit while a turn is open is ignored. Switching conversations
- * invalidates the in-flight turn so its reply cannot land in the new thread,
+ * A second submit supersedes the open turn: invalidateInFlight() bumps the
+ * generation so the older reply cannot render, then tryStart() opens the new
+ * one. Switching conversations does the same for the thread that was left,
  * and thinking is cleared on success, error, timeout, and abort.
  */
 
@@ -50,6 +51,17 @@ export function createChatTurnGuard(conversationId: string) {
       state = { ...state, locked: false, thinking: false, lastOutcome: outcome };
       return true;
     },
+    /** Drop an in-flight reply without changing which conversation is open. */
+    invalidateInFlight(): void {
+      if (!state.locked && !state.thinking) return;
+      state = {
+        thinking: false,
+        locked: false,
+        generation: state.generation + 1,
+        conversationId: state.conversationId,
+        lastOutcome: "abort",
+      };
+    },
     switchConversation(nextConversationId: string): void {
       state = {
         thinking: false,
@@ -93,4 +105,21 @@ export function shouldCommitTurnToActiveView(args: {
     args.activeConversationId === args.originConversationId &&
     args.generation === args.currentGeneration
   );
+}
+
+/**
+ * A reply may render only for the turn that still owns the transcript and only
+ * when that turn's user text is still the latest user message on screen.
+ */
+export function canCommitAssistantReply(args: {
+  revisionOwns: boolean;
+  turnUserText: string;
+  liveMessages: Array<{ role: string; text?: string; content?: string }>;
+}): boolean {
+  if (!args.revisionOwns) return false;
+  const expected = args.turnUserText.trim();
+  if (!expected) return false;
+  const lastUser = [...args.liveMessages].reverse().find((message) => message.role === "user");
+  const live = (lastUser?.text ?? lastUser?.content ?? "").trim();
+  return live === expected;
 }

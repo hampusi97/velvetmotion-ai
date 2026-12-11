@@ -19,9 +19,13 @@ export async function freeChat(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      cache: "no-store",
       body: JSON.stringify({
         model: opts.model || "openai",
         messages,
+        // seed -1 skips Pollinations' shared prompt cache, which otherwise
+        // replays a previous completion when the body matches an earlier turn.
+        seed: -1,
         referrer: "velvetmotion",
       }),
     },

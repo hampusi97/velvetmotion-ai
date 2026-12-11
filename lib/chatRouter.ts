@@ -77,7 +77,34 @@ export type ChatRouterRuntime = {
   fetchImpl?: typeof fetch;
   /** Overrides the per-attempt timeout. Timeouts do not retry. */
   timeoutMs?: number;
+  /**
+   * The user text this turn must answer. When the transcript snapshot is stale
+   * or has several unanswered user lines, this becomes the final message.
+   */
+  latestUserText?: string;
 };
+
+/**
+ * The payload's last message is the latest user turn.
+ * Trailing user lines are collapsed so a provider that answers the first
+ * pending user message after the assistant still sees this text, and a stale
+ * snapshot that never received the new line gets it appended.
+ */
+export function historyEndingWithLatestUser(
+  history: RouterMessage[],
+  latestUserText?: string,
+): RouterMessage[] {
+  const cleaned = history
+    .filter((message) => (message.role === "user" || message.role === "assistant") && message.text.trim())
+    .map((message) => ({ role: message.role, text: message.text.trim() }));
+  const hinted = (latestUserText || "").trim();
+  if (!hinted && cleaned.at(-1)?.role === "assistant") return cleaned.slice(-16);
+  const latest = hinted || [...cleaned].reverse().find((message) => message.role === "user")?.text || "";
+  if (!latest) return cleaned.slice(-16);
+  const kept = [...cleaned];
+  while (kept.length > 0 && kept[kept.length - 1].role === "user") kept.pop();
+  return [...kept.slice(-15), { role: "user", text: latest }];
+}
 
 function runtimeSettings(runtime?: ChatRouterRuntime): ChatRouterSettings {
   return runtime?.settings ?? loadRouterSettings();
@@ -336,11 +363,18 @@ async function callHordeText(
   const timeoutMs = runtime?.timeoutMs ?? CHAT_REQUEST_TIMEOUT_MS;
   const started = Date.now();
   const remaining = () => Math.max(0, timeoutMs - (Date.now() - started));
-  const transcript = history
-    .slice(-16)
+  const finalized = historyEndingWithLatestUser(history);
+  const latest = [...finalized].reverse().find((message) => message.role === "user")?.text || "";
+  const transcript = finalized
     .map((m) => `${m.role === "user" ? "User" : persona.name}: ${m.text}`)
     .join("\n");
-  const prompt = `${systemPrompt(persona)}\n\n${transcript}\n${persona.name}:`;
+  // Horde workers keep the front of a long prompt and cut the tail, which drops
+  // the newest user line. Trim the front and pin that line to the end.
+  const suffix = latest ? `\nUser: ${latest}\n${persona.name}:` : `\n${persona.name}:`;
+  let prompt = `${systemPrompt(persona)}\n\n${transcript}\n${persona.name}:`;
+  if (prompt.length > 7000) {
+    prompt = `${prompt.slice(0, Math.max(0, 7000 - suffix.length))}${suffix}`;
+  }
   const apiKey = runtimeSettings(runtime).aiHordeApiKey || "0000000000";
 
   const submit = async (): Promise<{ id: string; retryable: boolean }> => {
@@ -610,7 +644,8 @@ export async function generateCompanionReply(
   persona: CompanionPersona,
   runtime?: ChatRouterRuntime,
 ): Promise<{ text: string; providerUsed: string }> {
-  const lastUser = [...history].reverse().find((m) => m.role === "user")?.text || "";
+  const finalized = historyEndingWithLatestUser(history, runtime?.latestUserText);
+  const lastUser = [...finalized].reverse().find((m) => m.role === "user")?.text || "";
   const safety = assertCompliance(lastUser);
   if (!safety.ok) {
     return publishReply(persona, { text: safety.reason, providerUsed: "compliance-guard" }, "compliance block");
@@ -618,7 +653,7 @@ export async function generateCompanionReply(
 
   const chatMessages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
     { role: "system", content: systemPrompt(persona) },
-    ...history.slice(-16).map((m) => ({ role: m.role, content: m.text })),
+    ...finalized.map((m) => ({ role: m.role, content: m.text })),
   ];
 
   const llmRes = await tryOpenAIChatTiers(chatMessages, persona.name, runtime);
@@ -640,12 +675,12 @@ export async function generateCompanionReply(
 
   // Tier 4: Uncensored Cloud Route (AI Horde text)
   if (provider === "auto" || provider === "ai-horde") {
-    const hordeRaw = await callHordeText(persona, history, runtime);
+    const hordeRaw = await callHordeText(persona, finalized, runtime);
     const hordeClean = sanitizeCompanionReply(hordeRaw, persona.name);
     if (hordeClean) return publishReply(persona, { text: hordeClean, providerUsed: "ai-horde" });
   }
 
-  const fallback = buildContextAwareFallback(history, persona);
+  const fallback = buildContextAwareFallback(finalized, persona);
   const clean = sanitizeCompanionReply(fallback, persona.name).trim() || fallback;
   return publishReply(
     persona,

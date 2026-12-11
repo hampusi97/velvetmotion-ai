@@ -32,8 +32,8 @@ import { startIntimacyAudio, stopIntimacyAudio, updateIntimacyAudioIntensity } f
 import { CHARACTERS, allCharacters, fallbackReply, type Character } from "@/lib/characters";
 import { COMPANION_LIBRARY_EVENT } from "@/lib/companionLibrary";
 import { safeCompanionAvatarUrl } from "@/lib/avatarOptimize";
-import { chatDebugBadgeEnabled, continueCompanionScene, ensureVisibleReply, generateCompanionReply, loadRouterSettings, sanitizeCompanionReply, type RouterMessage } from "@/lib/chatRouter";
-import { createChatTurnGuard, createTranscriptRevision, shouldCommitTurnToActiveView, type ChatTurnOutcome } from "@/lib/chatTurn";
+import { chatDebugBadgeEnabled, continueCompanionScene, ensureVisibleReply, generateCompanionReply, historyEndingWithLatestUser, loadRouterSettings, sanitizeCompanionReply, type RouterMessage } from "@/lib/chatRouter";
+import { canCommitAssistantReply, createChatTurnGuard, createTranscriptRevision, shouldCommitTurnToActiveView, type ChatTurnOutcome } from "@/lib/chatTurn";
 import { assertCompliance } from "@/lib/complianceFilter";
 import {
   listChatBranchesDB,
@@ -202,7 +202,9 @@ export function CharacterChat({ character, romanceMode, onBack, onOpen3D, onSele
   const guardRef = useRef(createChatTurnGuard(character.id));
   const transcriptRevisions = useRef(createTranscriptRevision());
   const messagesRef = useRef<ChatMessage[]>([]);
-  messagesRef.current = messages;
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
   const [intimacy, setIntimacy] = useState(character.intimacy);
   const [voiceOn, setVoiceOn] = useState(true);
   const [speakingId, setSpeakingId] = useState<number | null>(null);
@@ -260,6 +262,7 @@ export function CharacterChat({ character, romanceMode, onBack, onOpen3D, onSele
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   if (character.id !== activeCharacterId) {
+    messagesRef.current = [];
     setActiveCharacterId(character.id);
     setMessages([]);
     setTranscriptReady(false);
@@ -315,7 +318,8 @@ export function CharacterChat({ character, romanceMode, onBack, onOpen3D, onSele
         fromDb = null;
       }
       if (cancelled || guardRef.current.snapshot().conversationId !== requestedId) return;
-      if (guardRef.current.snapshot().locked) {
+      // A slow IndexedDB read must not replace a transcript the user already continued.
+      if (guardRef.current.snapshot().locked || messagesRef.current.some((message) => message.role === "user")) {
         setTranscriptReady(true);
         return;
       }
@@ -381,6 +385,7 @@ export function CharacterChat({ character, romanceMode, onBack, onOpen3D, onSele
 
   const beginTurn = (opts?: { thinking?: boolean }) => {
     if (!transcriptReady) return null;
+    if (guardRef.current.snapshot().locked) guardRef.current.invalidateInFlight();
     const generation = guardRef.current.tryStart();
     if (generation === null) return null;
     const originId = character.id;
@@ -592,16 +597,17 @@ export function CharacterChat({ character, romanceMode, onBack, onOpen3D, onSele
       /* ignore */
     }
 
-    const history: RouterMessage[] = historyMsgs
-      .slice(-16)
-      .map((m) => ({ role: m.role as "user" | "assistant", text: m.content }));
+    const history: RouterMessage[] = historyEndingWithLatestUser(
+      historyMsgs.slice(-16).map((m) => ({ role: m.role as "user" | "assistant", text: m.content || "" })),
+      userPrompt,
+    );
     const persona = buildPersonaPayload(userPrompt);
     // Never pass a fabricated assistant reply off as a connected model result.
     const requireConnectedModel = ["custom", "local", "openrouter"].includes(loadRouterSettings().provider);
     let routedText = "";
     let providerUsed = "character-voice-fallback";
     try {
-      const routed = await generateCompanionReply(history, persona);
+      const routed = await generateCompanionReply(history, persona, { latestUserText: userPrompt });
       providerUsed = routed.providerUsed;
       if (requireConnectedModel && providerUsed === "in-character-fallback") {
         throw new Error("The AI model isn\'t responding. Check your selected provider connection and retry.");
@@ -740,18 +746,29 @@ export function CharacterChat({ character, romanceMode, onBack, onOpen3D, onSele
         replyText += `\n\n*She remembers.* “Still thinking about ${kinks[kinks.length - 1]}…”`;
       }
 
+      const replyStillCurrent = () =>
+        turn.isCurrent() &&
+        canCommitAssistantReply({
+          revisionOwns: true,
+          turnUserText: text,
+          liveMessages: messagesRef.current,
+        });
+      if (!replyStillCurrent()) {
+        turn.finish("abort");
+        return;
+      }
       pushShort(character.id, "assistant", replyText);
       const bubbles = splitIntoNaturalBubbles(replyText).map((bubble) => bubble.trim()).filter(Boolean);
       if (bubbles.length === 0) bubbles.push(fallbackReply(character, text, romanceMode));
-      let latestBatch: ChatMessage[] = [...next, { role: "assistant", content: bubbles[0], providerUsed }];
+      let latestBatch: ChatMessage[] = [...messagesRef.current, { role: "assistant", content: bubbles[0], providerUsed }];
       turn.commit(latestBatch);
       replied = true;
       turn.clearThinking();
 
       if (bubbles.length > 1) {
         await new Promise((r) => setTimeout(r, 750));
-        if (turn.isCurrent()) {
-          latestBatch = [...latestBatch, { role: "assistant", content: bubbles.slice(1).join(" ") }];
+        if (replyStillCurrent()) {
+          latestBatch = [...messagesRef.current, { role: "assistant", content: bubbles.slice(1).join(" ") }];
           turn.commit(latestBatch);
         }
       }
