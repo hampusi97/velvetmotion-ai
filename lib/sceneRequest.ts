@@ -207,9 +207,10 @@ export function buildContextualMediaSpec(opts: {
       ? extractSceneFromConversation(assistantReply, recentMessages)
       : "";
 
-  const combinedScene = [inlineClean || userVisual, convoScene]
-    .filter(Boolean)
-    .join(", ")
+  // A specific user scene wins. A model image-tag must not replace "smiling at a cafe" with a default portrait.
+  const combinedScene = (userVisual.length >= 8
+    ? userVisual
+    : [inlineClean, userVisual, convoScene].filter(Boolean).join(", "))
     .slice(0, 220)
     .trim();
 
@@ -219,7 +220,7 @@ export function buildContextualMediaSpec(opts: {
   }
 
   const label = parsed?.label || (mood === "scene" ? "Scene Photo" : "Selfie");
-  const visualPrompt = combinedScene || parsed?.extra || "candid intimate portrait looking at camera, natural lighting";
+  const visualPrompt = combinedScene || parsed?.extra || "candid portrait looking at camera, natural daylight";
   const motionId = pickMotionPreset(`${userText} ${combinedScene}`, mood);
 
   return { mood, label, visualPrompt, motionId };

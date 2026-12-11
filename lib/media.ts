@@ -14,6 +14,7 @@ import { generateComfySfwPortrait, probeComfyUi } from "./comfyBridge";
 import { generateLocalImage } from "./comfyClient";
 import { generateHordeImage } from "./aiHorde";
 import { lockIdentity } from "./identityLock";
+import { composeImagePrompt } from "./imagePrompt";
 import { generateConfiguredImage, generatePollinationsImage } from "./imageProviders";
 import { fetchWorkerImage } from "./imageWorker";
 import { remoteImageToStableDataUrl, toStableDataUrl } from "./imageStore";
@@ -89,30 +90,11 @@ const MOOD_PROMPTS: Record<MediaMood, string> = {
 type PromptCharacter = Pick<Character, "id" | "name" | "figure" | "age"> & { visualDna?: string };
 
 function buildPrompt(character: PromptCharacter, mood: MediaMood, extra = ""): string {
-  const visualDna = character.visualDna || character.figure || "beautiful adult woman with unique distinctive face, natural features, photoreal";
   const userScene = extra.trim();
-  // When the user asks for a specific scene, put that first so it is not overridden by face-lock boilerplate.
-  if (userScene.length > 12) {
-    return [
-      userScene,
-      visualDna,
-      `adult woman ${character.age || 24} years old, 21+`,
-      MOOD_PROMPTS[mood],
-      "photoreal, high detail, natural skin",
-    ]
-      .filter(Boolean)
-      .join(". ");
+  if (userScene) {
+    return composeImagePrompt({ userPrompt: userScene, character });
   }
-  return [
-    visualDna,
-    `adult woman ${character.age || 24} years old, 21+`,
-    `${character.name}, same face every shot, consistent identity lock, unique facial features, distinctive look`,
-    MOOD_PROMPTS[mood],
-    userScene,
-    "looking at viewer, sharp focused eyes, natural proportions, high detail skin texture with pores, photoreal, no plastic skin, no AI artifacts",
-  ]
-    .filter(Boolean)
-    .join(". ");
+  return composeImagePrompt({ character, moodHint: MOOD_PROMPTS[mood] });
 }
 
 async function tryHomeEngineImage(
@@ -170,12 +152,15 @@ export async function resolveBestMediaUrl(
   const rawPrompt = buildPrompt(character, mood, extra);
   const settings = typeof window !== "undefined" ? getMediaSettings() : null;
   // A shared face seed keeps companion identity more stable across generations.
-  const base = settings?.aggressiveFaceLock
+  const sceneFirst = extra.trim().length > 0;
+  const base = !sceneFirst && settings?.aggressiveFaceLock
     ? Math.max(1, faceSeed(character))
     : randomGenerationSeed();
-  // Add a random offset so each generation differs even with face lock on.
-  const requestedSeed = (base + Math.floor(Math.random() * 999_999)) % 2_000_000_000 || 1;
-  const locked = lockIdentity(rawPrompt, character.id, requestedSeed);
+  // A user scene always gets a fresh seed so two prompts cannot reuse one portrait.
+  const requestedSeed = sceneFirst
+    ? randomGenerationSeed()
+    : (base + Math.floor(Math.random() * 999_999)) % 2_000_000_000 || 1;
+  const locked = lockIdentity(rawPrompt, character.id, requestedSeed, { sceneFirst });
   const prompt = locked.prompt;
   const seed = locked.seed;
   // Never route mature requests through the general-purpose, SFW-only worker.

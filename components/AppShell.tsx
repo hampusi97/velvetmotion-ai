@@ -421,11 +421,13 @@ export function AppShell({ initialView = "home" }: { initialView?: ShellRouteVie
   const suppressFooter =
     pathname.startsWith("/chat") ||
     pathname.startsWith("/group") ||
+    pathname.startsWith("/shorts") ||
     view === "chat" ||
-    view === "group";
+    view === "group" ||
+    view === "shorts";
 
   return (
-    <div className="min-h-screen bg-[#08080e] text-[#f7f7fc] pb-16 lg:pb-0">
+    <div className={view === "shorts" ? "h-[100dvh] overflow-hidden bg-[#08080e] text-[#f7f7fc]" : "min-h-screen bg-[#08080e] text-[#f7f7fc] pb-16 lg:pb-0"}>
       <SiteHeader
         view={view}
         menuOpen={menuOpen}
@@ -444,7 +446,9 @@ export function AppShell({ initialView = "home" }: { initialView?: ShellRouteVie
           className={
             view === "home"
               ? "flex-1 min-w-0"
-              : containerClass + (suppressFooter ? " flex-1 py-2 min-w-0" : " flex-1 py-6 min-w-0")
+              : view === "shorts"
+                ? "flex h-[calc(100dvh-3.5rem-4.4rem)] min-h-0 min-w-0 flex-1 flex-col overflow-hidden px-3 py-2 sm:px-4 lg:h-[calc(100dvh-3.5rem)]"
+                : containerClass + (suppressFooter ? " flex-1 py-2 min-w-0" : " flex-1 py-6 min-w-0")
           }
         >
           <div className="px-3 pt-2">

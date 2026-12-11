@@ -82,7 +82,13 @@ export async function generateStudioPicture(
   // Detect adult requests even when the user types a custom prompt without
   // enabling Studio's mature-content switch; the generic worker is not suitable.
   const requiresAdultEngine = Boolean(req.nsfw) || /\b(nsfw|nude|nudity|explicit|sexual|lingerie)\b/i.test(req.prompt);
-  const locked = lockIdentity(req.prompt, req.characterId, req.seed);
+  const landscape = /\bno people\b|\bno portrait\b/i.test(req.prompt);
+  const locked = lockIdentity(
+    req.prompt,
+    landscape ? undefined : req.characterId,
+    req.seed ?? Math.floor(Math.random() * 2_000_000_000) + 1,
+    { sceneFirst: true },
+  );
   const parsedSeed = locked.seed;
   const lockedPrompt = locked.prompt;
   const t0 = performance.now();

@@ -189,6 +189,11 @@ html, body {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+  /* Shorts motion is the content, so it stays visible, just slower. */
+  .vm-short-photo[data-playing="true"] {
+    animation-duration: 16s !important;
+    animation-iteration-count: infinite !important;
+  }
 }
 
 
@@ -314,4 +319,53 @@ html, body {
   .vm-live-light-sweep {
     animation: none !important;
   }
+}
+
+.vm-short-photo {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  width: 148%;
+  height: 148%;
+  max-width: none !important;
+  object-fit: cover;
+  object-position: center 18%;
+  transform: translate3d(-50%, -50%, 0) scale(1);
+  animation-duration: 8s;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  animation-direction: alternate;
+  animation-play-state: paused;
+  will-change: transform;
+}
+.vm-short-photo[data-playing="true"] { animation-play-state: running; }
+.vm-short-photo[data-motion="zoom-in-left"] { animation-name: vm-kb-zoom-in-left; }
+.vm-short-photo[data-motion="zoom-out-right"] { animation-name: vm-kb-zoom-out-right; }
+.vm-short-photo[data-motion="pan-up"] { animation-name: vm-kb-pan-up; }
+.vm-short-photo[data-motion="pan-down"] { animation-name: vm-kb-pan-down; }
+.vm-short-photo[data-motion="drift-diagonal"] { animation-name: vm-kb-drift-diagonal; }
+.vm-short-photo[data-motion="push-in-rise"] { animation-name: vm-kb-push-in-rise; }
+@keyframes vm-kb-zoom-in-left {
+  from { transform: translate3d(-50%, -50%, 0) scale(1); }
+  to { transform: translate3d(-58%, -56%, 0) scale(1.36); }
+}
+@keyframes vm-kb-zoom-out-right {
+  from { transform: translate3d(-58%, -48%, 0) scale(1.34); }
+  to { transform: translate3d(-46%, -54%, 0) scale(1.04); }
+}
+@keyframes vm-kb-pan-up {
+  from { transform: translate3d(-50%, -42%, 0) scale(1.22); }
+  to { transform: translate3d(-50%, -62%, 0) scale(1.22); }
+}
+@keyframes vm-kb-pan-down {
+  from { transform: translate3d(-54%, -58%, 0) scale(1.24); }
+  to { transform: translate3d(-46%, -42%, 0) scale(1.18); }
+}
+@keyframes vm-kb-drift-diagonal {
+  from { transform: translate3d(-44%, -44%, 0) scale(1.16); }
+  to { transform: translate3d(-60%, -60%, 0) scale(1.32); }
+}
+@keyframes vm-kb-push-in-rise {
+  from { transform: translate3d(-50%, -58%, 0) scale(1.08); }
+  to { transform: translate3d(-56%, -46%, 0) scale(1.38); }
 }

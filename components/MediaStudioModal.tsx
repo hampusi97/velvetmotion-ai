@@ -16,6 +16,7 @@ import {
 } from '@/lib/canvasVideoExporter';
 import { generateComfySfwPortrait, probeComfyUi } from '@/lib/comfyBridge';
 import { generateStudioPicture } from '@/lib/mediaGenerator';
+import { composeImagePrompt } from '@/lib/imagePrompt';
 import { FotoXTemplates, type SceneTemplate } from '@/components/FotoXTemplates';
 import { EffectsGrid } from '@/components/EffectsGrid';
 import type { Effect } from '@/data/effects';
@@ -240,29 +241,19 @@ export default function MediaStudioModal({
     }
     const preset = SCENE_PRESETS.find((p) => p.id === sceneId) ?? SCENE_PRESETS[0];
     const custom = customPrompt.trim();
-    const prompt = custom
-      ? [
-          custom,
-          preset.suffix,
-          studioStyle,
-          cameraStyle,
-          lightingStyle,
-          `aspect ${aspect.id}, photorealistic lighting, consenting adult 21+`,
-        ]
-          .filter(Boolean)
-          .join(', ')
-      : [
-          companion.visualDna,
-          preset.suffix,
-          studioStyle,
-          cameraStyle,
-          lightingStyle,
-          wardrobeStyle,
-          `aspect ${aspect.id}, photorealistic lighting, consenting adult 21+`,
-        ]
-          .filter(Boolean)
-          .join(', ');
-    const parsedSeed = Number(seedLock) || Math.floor(Math.random() * 90000 + 1000);
+    const prompt = composeImagePrompt({
+      userPrompt: custom,
+      character: { name: companion.name, age: companion.age, visualDna: companion.visualDna },
+      style: studioStyle,
+      scene: custom ? "" : preset.suffix,
+      camera: custom ? "" : cameraStyle,
+      lighting: custom ? "" : lightingStyle,
+      wardrobe: custom ? "" : wardrobeStyle,
+    });
+    const lockedSeed = Number(seedLock);
+    const parsedSeed = seedLock.trim() && Number.isFinite(lockedSeed) && lockedSeed > 0
+      ? lockedSeed
+      : Math.floor(Math.random() * 2_000_000_000) + 1;
     const wantsNsfw = nsfwMode || preset.nsfw;
     const safeNegative = negativePrompt.trim().slice(0, 360);
 
@@ -321,7 +312,8 @@ export default function MediaStudioModal({
       setEngineBadge(result.engine);
       handleSaveToCollection(result.imageUrl, wantsNsfw ? 'selfie' : 'studio-photo');
       setGenerationStatus('success');
-      setStatusMsg(`Rendered via ${result.engine} in ${result.elapsedSec}s (seed ${result.seed}) · Auto-saved to Photo Diary & Collection`);
+      const shown = (custom || preset.label).slice(0, 80);
+      setStatusMsg(`Rendered via ${result.engine} in ${result.elapsedSec}s (seed ${result.seed}) · “${shown}”`);
     } catch (err) {
       setGenerationStatus('error');
       setErrorMsg(err instanceof Error ? err.message : 'Photo generation failed.');
@@ -812,9 +804,10 @@ export default function MediaStudioModal({
 
           <textarea
             rows={2}
+            aria-label="Image prompt"
             value={customPrompt}
             onChange={(e) => setCustomPrompt(e.target.value)}
-            placeholder="Custom outfit, neon lighting, pose or mood..."
+            placeholder="Describe the scene, for example a sunset over the ocean"
             className="w-full rounded-xl border border-white/15 bg-[#05050a] px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:border-[#ff1e8e] focus:outline-none"
           />
 
@@ -893,6 +886,9 @@ export default function MediaStudioModal({
                   </button>
                 )}
               </div>
+              {customPrompt.trim() && (
+                <p className="text-center text-[11px] font-semibold text-[#00ffa3]">Scene: {customPrompt.trim()}</p>
+              )}
               <div className="flex flex-wrap justify-center gap-2">
                 <a
                   href={generatedPhoto}

@@ -2,13 +2,31 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Heart, MessageCircle, Pause, Play, Volume2 } from "lucide-react";
+import { FLAGSHIP_COMPANIONS } from "@/data/companions";
 import { CHARACTERS } from "@/lib/characters";
 import { SHORTS_GENRES, SHORTS_SERIES } from "@/lib/shortsCatalog";
 import { staticPortraitUrl } from "@/lib/portraitFallback";
 import { speakWithNeuralVoice } from "@/lib/kokoroTts";
 import { generateStudioVideoClip } from "@/lib/canvasVideoExporter";
+import {
+  isTypingTarget,
+  kenBurnsMotion,
+  stepFromKey,
+  stepFromSwipe,
+  stepFromWheel,
+  usableShortVideo,
+  type WheelGate,
+} from "@/lib/shortsPlayback";
 
-const kenburns = `@keyframes kenburns { 0% { transform: scale(1) translate(0,0); } 50% { transform: scale(1.18) translate(-3%,-2%); } 100% { transform: scale(1) translate(0,0); } } .animate-kenburns { animation: kenburns 11s ease-in-out infinite; }`;
+const CAST: Record<string, string> = {
+  "yes-maam": "sloane-kensington",
+  "neighbor-key": "chloe-parker",
+  "cuck-toast": "nadine-okoye",
+  "joi-nights": "aria-velasco",
+  stepsister: "yumi-chen",
+  "sph-desk": "camille-laurent",
+  "blindfold-hour": "raven-vance",
+};
 
 export function ShortsFeed({
   onHome,
@@ -24,39 +42,80 @@ export function ShortsFeed({
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [exportNote, setExportNote] = useState<string | null>(null);
   const [active, setActive] = useState(0);
-  const feedRef = useRef<HTMLDivElement>(null);
+  const [failedVideo, setFailedVideo] = useState<Record<string, boolean>>({});
+  const stageRef = useRef<HTMLDivElement>(null);
+  const wheelGate = useRef<WheelGate>({ accum: 0, lockedUntil: 0 });
+  const touchStart = useRef<{ x: number; y: number } | null>(null);
+  const activeRef = useRef(0);
+  const countRef = useRef(1);
 
-  const goTo = useCallback((dir: 1 | -1) => {
-    const el = feedRef.current;
-    if (!el) return;
-    const cards = el.querySelectorAll("section");
-    if (!cards.length) return;
+  const items = useMemo(() => {
+    const filtered = genre === "All" ? SHORTS_SERIES : SHORTS_SERIES.filter((s) => s.genre === genre);
+    return filtered.map((series, idx) => {
+      const companion = FLAGSHIP_COMPANIONS.find((c) => c.id === CAST[series.id]);
+      const character =
+        (companion && CHARACTERS.find((c) => c.id === companion.id)) ||
+        CHARACTERS[idx % CHARACTERS.length];
+      const ep = series.episodes[0];
+      return {
+        series,
+        ep,
+        character,
+        portrait: companion?.portraitUrl || staticPortraitUrl(character.id),
+        videoUrl: usableShortVideo(companion?.previewVideoUrl),
+        motion: kenBurnsMotion(idx),
+      };
+    });
+  }, [genre]);
+
+  useEffect(() => {
+    setActive(0);
+  }, [genre]);
+
+  useEffect(() => {
+    activeRef.current = active;
+    countRef.current = items.length;
+  }, [active, items.length]);
+
+  const go = useCallback((dir: -1 | 1) => {
     setActive((i) => {
-      const next = Math.max(0, Math.min(cards.length - 1, i + dir));
-      cards[next]?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const next = i + dir;
+      if (next < 0 || next >= countRef.current) return i;
       return next;
     });
   }, []);
 
   useEffect(() => {
+    const html = document.documentElement;
+    const body = document.body;
+    const prevHtml = html.style.overflow;
+    const prevBody = body.style.overflow;
+    html.style.overflow = "hidden";
+    body.style.overflow = "hidden";
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "ArrowDown" || e.key === "ArrowRight") { e.preventDefault(); goTo(1); }
-      if (e.key === "ArrowUp" || e.key === "ArrowLeft") { e.preventDefault(); goTo(-1); }
+      if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
+      const step = stepFromKey(e.key);
+      if (!step) return;
+      e.preventDefault();
+      go(step);
     };
     const onWheel = (e: WheelEvent) => {
-      const el = feedRef.current;
-      if (!el || !el.contains(e.target as Node)) return;
-      if (Math.abs(e.deltaY) < 12) return;
       e.preventDefault();
-      goTo(e.deltaY > 0 ? 1 : -1);
+      const now = performance.now();
+      const next = stepFromWheel(wheelGate.current, e.deltaY, now);
+      wheelGate.current = next.gate;
+      if (next.step) go(next.step);
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("wheel", onWheel, { passive: false });
     return () => {
+      html.style.overflow = prevHtml;
+      body.style.overflow = prevBody;
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("wheel", onWheel);
     };
-  }, [goTo]);
+  }, [go]);
 
   const exportClip = async (seriesId: string, portraitUrl: string, title: string) => {
     if (exportingId) return;
@@ -82,27 +141,9 @@ export function ShortsFeed({
     }
   };
 
-  const items = useMemo(() => {
-    const filtered = genre === "All" ? SHORTS_SERIES : SHORTS_SERIES.filter((s) => s.genre === genre);
-    return filtered.map((series, idx) => {
-      const hint = series.characterHint.toLowerCase();
-      const character =
-        CHARACTERS.find((c) => c.tags.some((t) => t.toLowerCase().includes(hint.split("-")[0]))) ||
-        CHARACTERS[idx % CHARACTERS.length];
-      const ep = series.episodes[0];
-      return { series, ep, character, portrait: staticPortraitUrl(character.id) };
-    });
-  }, [genre]);
-
-  const toggleLike = (id: string) => {
-    setLikedIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
-
   return (
-    <div className="mx-auto max-w-md space-y-3 pb-20">
-      <style>{kenburns}</style>
-
-      <div className="flex items-center justify-between gap-2">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-1 pb-2">
         <button type="button" onClick={onHome} className="text-xs text-[#00f5ff] hover:underline">
           ← Home
         </button>
@@ -112,7 +153,7 @@ export function ShortsFeed({
         </span>
       </div>
 
-      <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-1">
+      <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-2">
         {["All", ...SHORTS_GENRES].map((g) => (
           <button
             key={g}
@@ -127,115 +168,113 @@ export function ShortsFeed({
         ))}
       </div>
 
-      {/* Full-height CSS snap-y snap-mandatory vertical feed */}
-      <div ref={feedRef} className="h-[76dvh] snap-y snap-mandatory overflow-y-auto no-scrollbar space-y-4 rounded-3xl">
-        {items.map(({ series, ep, character, portrait }, idx) => {
+      <div
+        ref={stageRef}
+        className="relative min-h-0 flex-1 overflow-hidden rounded-3xl"
+        style={{ touchAction: "none" }}
+        aria-label="Shorts feed"
+        onTouchStart={(e) => {
+          if ((e.target as HTMLElement).closest("button, a, input, textarea")) return;
+          const t = e.changedTouches[0];
+          touchStart.current = { x: t.clientX, y: t.clientY };
+        }}
+        onTouchEnd={(e) => {
+          const start = touchStart.current;
+          touchStart.current = null;
+          if (!start) return;
+          const t = e.changedTouches[0];
+          const dx = start.x - t.clientX;
+          const dy = start.y - t.clientY;
+          if (Math.abs(dx) > Math.abs(dy)) return;
+          const step = stepFromSwipe(dy);
+          if (step) go(step);
+        }}
+      >
+        {items.map(({ series, ep, character, portrait, videoUrl, motion }, idx) => {
+          const isActive = idx === active;
+          const showVideo = Boolean(videoUrl) && !failedVideo[series.id];
+          const playing = isActive && !paused;
           const liked = Boolean(likedIds[series.id]);
-          const animDur = pace === 1.5 ? "7s" : "11s";
           return (
             <section
               key={series.id}
-              className="relative h-[74dvh] snap-start snap-always rounded-3xl overflow-hidden neon-border-sweep"
+              aria-hidden={!isActive}
+              className="absolute inset-0"
+              style={{
+                transform: `translate3d(0, ${(idx - active) * 100}%, 0)`,
+                transition: "transform 420ms cubic-bezier(.22,.8,.3,1)",
+              }}
             >
-              <div className="neon-sweep-inner relative h-full w-full overflow-hidden bg-[#05050a]">
-                <img
-                  src={portrait}
-                  alt={character.name}
-                  loading={idx <= 1 ? "eager" : "lazy"}
-                  style={{
-                    animationDuration: animDur,
-                    animationPlayState: paused ? "paused" : "running",
-                  }}
-                  className="absolute inset-0 h-full w-full object-cover object-top animate-kenburns"
-                />
-                {/* Preload next clip portrait */}
-                {items[idx + 1] && <link rel="preload" as="image" href={items[idx + 1].portrait} />}
+              <div className="relative h-full w-full overflow-hidden bg-[#05050a]">
+                {isActive && showVideo ? (
+                  <video
+                    key={videoUrl}
+                    src={videoUrl || undefined}
+                    poster={portrait}
+                    autoPlay={playing}
+                    muted
+                    loop
+                    playsInline
+                    className="absolute inset-0 h-full w-full object-cover object-top"
+                    onError={() => setFailedVideo((prev) => ({ ...prev, [series.id]: true }))}
+                    ref={(node) => {
+                      if (!node) return;
+                      if (playing) void node.play().catch(() => setFailedVideo((prev) => ({ ...prev, [series.id]: true })));
+                      else node.pause();
+                    }}
+                  />
+                ) : (
+                  <img
+                    src={portrait}
+                    alt={character.name}
+                    data-playing={playing ? "true" : "false"}
+                    data-motion={motion}
+                    style={{ animationDuration: pace === 1.5 ? "5.5s" : "8s" }}
+                    className="vm-short-photo"
+                  />
+                )}
 
-                <div className="absolute inset-0 bg-gradient-to-t from-[#05050a] via-black/25 to-black/30" />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#05050a] via-transparent to-black/25" />
                 <div className="absolute left-3 top-3 z-20 rounded-full border border-[#00ffa3]/40 bg-black/70 px-2.5 py-0.5 text-[10px] font-bold text-[#00ffa3]">
-                  {paused ? "Paused" : "Playing"} · Motion
+                  {paused ? "Paused" : showVideo && isActive ? "Clip" : "Portrait motion"} · {idx + 1}/{items.length}
                 </div>
 
-
-                {/* Neon Glass Right-Side Action Rail */}
-                <div className="absolute right-3 top-1/2 -translate-y-1/2 z-20 flex flex-col gap-2.5">
-                  <button
-                    type="button"
-                    aria-label="Like Short"
-                    onClick={() => toggleLike(series.id)}
-                    className={`flex h-11 w-11 items-center justify-center rounded-full neon-glass transition ${
-                      liked ? "text-[#ff1e8e] border-[#ff1e8e]" : "text-white"
-                    }`}
-                  >
+                <div className="absolute right-3 top-1/2 z-20 flex -translate-y-1/2 flex-col gap-2.5">
+                  <button type="button" aria-label="Like Short" onClick={() => setLikedIds((prev) => ({ ...prev, [series.id]: !prev[series.id] }))} className={`flex h-11 w-11 items-center justify-center rounded-full neon-glass ${liked ? "text-[#ff1e8e]" : "text-white"}`}>
                     <Heart className={`h-5 w-5 ${liked ? "fill-current" : ""}`} />
                   </button>
-                  <button
-                    type="button"
-                    aria-label="Chat in Scene"
-                    onClick={() => onChat(character.id)}
-                    className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-[#00f5ff]"
-                  >
+                  <button type="button" aria-label="Chat in Scene" onClick={() => onChat(character.id)} className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-[#00f5ff]">
                     <MessageCircle className="h-5 w-5" />
                   </button>
-                  <button
-                    type="button"
-                    aria-label="Play Audio"
-                    onClick={() => void speakWithNeuralVoice(`${ep.title}. ${series.blurb}`, { voiceId: character.voiceId })}
-                    className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-pink-200"
-                  >
+                  <button type="button" aria-label="Play Audio" onClick={() => void speakWithNeuralVoice(`${ep.title}. ${series.blurb}`, { voiceId: character.voiceId })} className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-pink-200">
                     <Volume2 className="h-5 w-5" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setPace((p) => (p === 1 ? 1.5 : 1))}
-                    className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-[11px] font-bold text-[#00f5ff]"
-                  >
+                  <button type="button" onClick={() => setPace((p) => (p === 1 ? 1.5 : 1))} className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-[11px] font-bold text-[#00f5ff]">
                     {pace}x
                   </button>
-                  <button
-                    type="button"
-                    aria-label={paused ? "Play" : "Pause"}
-                    onClick={() => setPaused((p) => !p)}
-                    className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-white"
-                  >
+                  <button type="button" aria-label={paused ? "Play" : "Pause"} onClick={() => setPaused((p) => !p)} className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-white">
                     {paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
                   </button>
-                  <button
-                    type="button"
-                    aria-label="Export .webm video clip"
-                    disabled={exportingId === series.id}
-                    onClick={() => void exportClip(series.id, portrait, ep.title)}
-                    className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-[#00ffa3] disabled:opacity-50"
-                    title="Generate & Download 5s .webm Motion Loop"
-                  >
+                  <button type="button" aria-label="Export .webm video clip" disabled={exportingId === series.id} onClick={() => void exportClip(series.id, portrait, ep.title)} className="flex h-11 w-11 items-center justify-center rounded-full neon-glass text-[#00ffa3] disabled:opacity-50">
                     <Download className={`h-4 w-4 ${exportingId === series.id ? "animate-bounce" : ""}`} />
                   </button>
                 </div>
 
-                {exportNote && exportingId === null && (
-                  <div className="absolute left-3 top-3 z-20 rounded-full border border-[#00ffa3]/40 bg-black/75 px-3 py-1 text-[10px] font-semibold text-[#00ffa3]">
+                {exportNote && exportingId === null && isActive && (
+                  <div className="absolute left-3 top-12 z-20 rounded-full border border-[#00ffa3]/40 bg-black/75 px-3 py-1 text-[10px] font-semibold text-[#00ffa3]">
                     {exportNote}
                   </div>
                 )}
 
-                {/* Bottom Overlay Info */}
-                <div className="absolute inset-x-0 bottom-0 p-5 bg-gradient-to-t from-[#05050a] via-black/80 to-transparent z-10 pr-16">
-                  <div className="flex items-center gap-2 mb-1.5">
-                    {ep.spicy && (
-                      <span className="rounded-full bg-[#ff1e8e] px-2 py-0.5 text-[10px] font-bold text-white">18+ SPICY</span>
-                    )}
-                    <span className="rounded-full border border-[#00f5ff]/40 bg-[#00f5ff]/15 px-2 py-0.5 text-[10px] font-bold text-[#00f5ff]">
-                      {series.genre}
-                    </span>
+                <div className="absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-[#05050a] via-black/80 to-transparent p-5 pb-6 pr-16 lg:pb-5">
+                  <div className="mb-1.5 flex items-center gap-2">
+                    {ep.spicy && <span className="rounded-full bg-[#ff1e8e] px-2 py-0.5 text-[10px] font-bold text-white">18+ SPICY</span>}
+                    <span className="rounded-full border border-[#00f5ff]/40 bg-[#00f5ff]/15 px-2 py-0.5 text-[10px] font-bold text-[#00f5ff]">{series.genre}</span>
                   </div>
                   <div className="text-xs font-semibold text-pink-300">{character.name} · {series.title}</div>
-                  <div className="text-base font-extrabold text-white mt-0.5">{ep.title}</div>
-                  <p className="text-xs text-[#a6a6c4] mt-1 line-clamp-2">{series.blurb}</p>
-                  <button
-                    type="button"
-                    onClick={() => onChat(character.id)}
-                    className="mt-3 w-full rounded-full neon-btn-primary py-2.5 text-xs font-bold text-white"
-                  >
+                  <div className="mt-0.5 text-base font-extrabold text-white">{ep.title}</div>
+                  <p className="mt-1 line-clamp-2 text-xs text-[#a6a6c4]">{series.blurb}</p>
+                  <button type="button" onClick={() => onChat(character.id)} className="neon-btn-primary mt-3 w-full rounded-full py-2.5 text-xs font-bold text-white">
                     💬 Chat in Scene with {character.name.split(" ")[0]}
                   </button>
                 </div>
